@@ -18,6 +18,9 @@ data class Dec(
     val released get() = Store.isReleased(row.status)
 }
 
+/** An MOH portal invoice as last seen. */
+data class MohInv(val inv: Moh.Inv, val firstSeen: Long = 0, val checked: Long = 0)
+
 object Store {
     private const val PREFS = "customs"
     private val RELEASED = Tr.key("تم الإفراج - الجمارك")
@@ -42,6 +45,28 @@ object Store {
     fun lastError(c: Context) = prefs(c).getString("lastError", null)
     fun setResult(c: Context, at: Long, error: String?) =
         prefs(c).edit().putLong("lastCheck", at).putString("lastError", error).apply()
+
+    // MOH drug-registration agent portal (invoice dashboard). Kept only in this app's private storage.
+    fun mohUser(c: Context) = prefs(c).getString("mohUser", "") ?: ""
+    fun mohPassword(c: Context) = prefs(c).getString("mohPassword", "") ?: ""
+    fun hasMoh(c: Context) = mohUser(c).isNotBlank() && mohPassword(c).isNotBlank()
+    fun setMoh(c: Context, user: String, password: String) =
+        prefs(c).edit().putString("mohUser", user.trim()).putString("mohPassword", password).apply()
+
+    fun mohError(c: Context) = prefs(c).getString("mohError", null)
+    fun setMohError(c: Context, error: String?) = prefs(c).edit().putString("mohError", error).apply()
+
+    fun loadMoh(c: Context): List<MohInv> {
+        val a = JSONArray(prefs(c).getString("moh", "[]") ?: "[]")
+        return (0 until a.length()).map { i ->
+            val o = a.getJSONObject(i)
+            MohInv(Moh.parse(o), o.optLong("firstSeen"), o.optLong("checked"))
+        }
+    }
+
+    fun saveMoh(c: Context, invs: Collection<MohInv>) = prefs(c).edit().putString("moh", JSONArray().apply {
+        invs.forEach { put(Moh.encode(it.inv).put("firstSeen", it.firstSeen).put("checked", it.checked)) }
+    }.toString()).apply()
 
     fun load(c: Context): List<Dec> = decode(prefs(c).getString("decs", "[]") ?: "[]")
     fun save(c: Context, decs: Collection<Dec>) = prefs(c).edit().putString("decs", encode(decs)).apply()

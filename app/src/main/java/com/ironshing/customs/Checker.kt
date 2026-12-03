@@ -2,11 +2,19 @@ package com.ironshing.customs
 
 import android.content.Context
 
-/** Fetches every declaration for the saved commercial registration numbers and merges it into the store. */
+/**
+ * Fetches every declaration for the saved commercial registration numbers and merges it into the store,
+ * then (when a login is saved) the MOH agent-portal invoice dashboard.
+ */
 object Checker {
     enum class Kind { NEW, CHANGED, RELEASED }
     data class Change(val dec: Dec, val kind: Kind)
-    data class Outcome(val decs: List<Dec>, val changes: List<Change>, val error: String?)
+    enum class MohKind { NEW, CHANGED, ACTION }
+    data class MohChange(val inv: MohInv, val kind: MohKind)
+    data class Outcome(
+        val decs: List<Dec>, val changes: List<Change>, val error: String?,
+        val moh: List<MohInv> = emptyList(), val mohChanges: List<MohChange> = emptyList(), val mohError: String? = null,
+    )
 
     private val lock = Any()
 
@@ -40,7 +48,42 @@ object Checker {
         val (decs, changes) = merge(old, found.values.toList(), en, now)
         Store.save(c, decs)
         Store.setResult(c, now, error)
-        Outcome(decs, changes, error)
+        val (moh, mohChanges, mohError) = runMoh(c, now)
+        Outcome(decs, changes, error, moh, mohChanges, mohError)
+    }
+
+    private fun runMoh(c: Context, now: Long): Triple<List<MohInv>, List<MohChange>, String?> {
+        val old = Store.loadMoh(c)
+        if (!Store.hasMoh(c)) return Triple(old, emptyList(), null)
+        return try {
+            val (invs, changes) = mergeMoh(old, Moh.fetch(Store.mohUser(c), Store.mohPassword(c)), now)
+            Store.saveMoh(c, invs)
+            Store.setMohError(c, null)
+            Triple(invs, changes, null)
+        } catch (e: Exception) {
+            val msg = e.message ?: e.javaClass.simpleName
+            Store.setMohError(c, msg)
+            Triple(old, emptyList(), msg)
+        }
+    }
+
+    /** Invoices the dashboard no longer lists are kept (as last seen) so finished ones stay in the history. */
+    fun mergeMoh(old: List<MohInv>, found: List<Moh.Inv>, now: Long): Pair<List<MohInv>, List<MohChange>> {
+        val byRef = old.associateByTo(linkedMapOf()) { it.inv.refNo }
+        val changes = mutableListOf<MohChange>()
+        for (inv in found) {
+            val prev = byRef[inv.refNo]
+            val m = MohInv(inv, prev?.firstSeen ?: now, now)
+            byRef[inv.refNo] = m
+            val nowAction = inv.needsAction || inv.needsUpload
+            when {
+                prev == null -> changes += MohChange(m, if (nowAction) MohKind.ACTION else MohKind.NEW)
+                prev.inv.state == inv.state -> {}
+                nowAction && !(prev.inv.needsAction || prev.inv.needsUpload) -> changes += MohChange(m, MohKind.ACTION)
+                else -> changes += MohChange(m, MohKind.CHANGED)
+            }
+        }
+        return byRef.values.toList() to changes
     }
 
     fun merge(old: List<Dec>, found: List<Pair<Epa.Row, String>>, en: Map<String, Epa.Row>, now: Long): Pair<List<Dec>, List<Change>> {

@@ -15,12 +15,15 @@ import android.content.Intent
 /** Periodic background check; posts a notification for new, changed or released declarations. */
 class CheckJob : JobService() {
     override fun onStartJob(params: JobParameters): Boolean {
-        if (Store.crs(this).isEmpty()) return false
+        if (Store.crs(this).isEmpty() && !Store.hasMoh(this)) return false
         Thread {
             val first = Store.load(this).isEmpty()
+            val firstMoh = Store.loadMoh(this).isEmpty()
             val out = Checker.run(this)
             if (!first) notify(this, out.changes)
-            jobFinished(params, out.error != null)
+            // First MOH sync: only shout about invoices that need something from us.
+            notifyMoh(this, if (firstMoh) out.mohChanges.filter { it.kind == Checker.MohKind.ACTION } else out.mohChanges)
+            jobFinished(params, out.error != null || out.mohError != null)
         }.start()
         return true
     }
@@ -30,6 +33,7 @@ class CheckJob : JobService() {
     companion object {
         private const val JOB = 1
         private const val CHANNEL = "declarations"
+        private const val MOH_CHANNEL = "moh"
 
         fun schedule(c: Context) {
             val js = c.getSystemService(JobScheduler::class.java)
@@ -67,6 +71,35 @@ class CheckJob : JobService() {
                         .setContentTitle(title)
                         .setContentText(text)
                         .setStyle(Notification.BigTextStyle().bigText(text + "\n" + d.row.status))
+                        .setContentIntent(open)
+                        .setAutoCancel(true)
+                        .build()
+                )
+            }
+        }
+    
+        fun notifyMoh(c: Context, changes: List<Checker.MohChange>) {
+            if (changes.isEmpty()) return
+            val nm = c.getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(NotificationChannel(MOH_CHANNEL, "MOH invoice updates", NotificationManager.IMPORTANCE_HIGH))
+            val open = PendingIntent.getActivity(c, 1, Intent(c, MainActivity::class.java).putExtra(MainActivity.EXTRA_TAB, 2),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            for (ch in changes) {
+                val i = ch.inv.inv
+                val title = when {
+                    ch.kind == Checker.MohKind.ACTION && i.needsUpload -> "MOH: re-upload needed · ${i.refNo}"
+                    ch.kind == Checker.MohKind.ACTION -> "MOH: action needed · ${i.refNo}"
+                    ch.kind == Checker.MohKind.NEW -> "MOH: new invoice · ${i.refNo}"
+                    else -> "MOH updated: ${i.refNo}"
+                }
+                val text = listOf(Tr.en(i.status), Tr.en(i.result)).filter { it.isNotBlank() }.joinToString(" · ")
+                nm.notify(
+                    ("moh" + i.refNo).hashCode(),
+                    Notification.Builder(c, MOH_CHANNEL)
+                        .setSmallIcon(R.drawable.ic_stat)
+                        .setContentTitle(title)
+                        .setContentText(text)
+                        .setStyle(Notification.BigTextStyle().bigText(listOf(text, i.desc, i.origin).filter { it.isNotBlank() }.joinToString("\n")))
                         .setContentIntent(open)
                         .setAutoCancel(true)
                         .build()
